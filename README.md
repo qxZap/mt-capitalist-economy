@@ -10,6 +10,12 @@ Paid distance is the average of the road and the full straight line between pick
 
 Slow routes are treated as off-road, going by the game's own route speed: between `RoadSpeed` (80 km/h) and `OffroadSpeed` (40 km/h) they lose the straight-line cut and gain up to `OffroadBonus` (1.5x). On a server this applies on the machine running the game.
 
+Storage at every delivery point is multiplied at runtime (`[Storage] Multiplier`, default 10).
+
+Economy console variables (company/bus/taxi profit share, patrol pay, depot use, town-status caps) are written in memory on whichever machine runs the world, and put back to the game's values elsewhere (`[Cvars]`).
+
+NPC company work counts toward town status by the game's own rules (`[Town]`): an NPC bus at a stop raises that town's bus rate, an NPC taxi fare the drop-off town's taxi rate. The game recomputes bus every second from its residents, so the plugin patches that one store to keep the higher of the game's figure and the stored one (found by byte pattern; logged and skipped if a game update changes it) and drains NPC credit at `BusDecayPerSecond`. Garbage credit from stock deltas is in but unconfirmed in game.
+
 Settings: `Binaries\Win64\plugins\capitalist_economy.ini`. On a dedicated server it must be installed on the server too.
 
 ## Install
