@@ -23,6 +23,7 @@
 #include <vector>
 #include <cstring>
 #include "../include/mt_plugin.hpp"
+#include "capitalist_pay.hpp"
 
 using namespace mt;
 
@@ -125,12 +126,21 @@ static std::unordered_map<std::wstring, Site> findCvars() {
 
 // Game thread. restore = false: our values (the game's own are kept first); true: the game's own back.
 static bool cvarsApplied;
+// 11-29: the scan reads the whole exe image (a 0.35-0.7 s frame when it ran here, on the game thread): it runs on the
+// plugin's own thread once the engine is up; until it is done, applying waits (worldPass retries every 10 s).
+static std::unordered_map<std::wstring, Site> sites;
+static volatile LONG sitesReady;
 static void applyCvars(bool restore) {
-    static std::unordered_map<std::wstring, Site> sites;
-    static bool scanned;
-    if (!scanned) { sites = findCvars(); scanned = true; }
+    if (!sitesReady) return;
     int wrong = 0, n = 0;
+    static bool mtnet = !iniDisabled(L"mt_net.ini");
     for (Cvar& c : cvars) {
+        // A variable the player's MTNet template sets is theirs (2026-11-26: our 840 overrode its stack height).
+        if (mtnet && !iniGet(L"mt_net.ini", L"CVars", c.key).empty()) {
+            if (!restore && !c.haveOrig) MT_LOG("cvar %ls: left to MTNet's template", c.key);
+            c.haveOrig = false;
+            continue;
+        }
         float now = readCvar(c.key);
         if (!restore && !c.haveOrig) { c.orig = now; c.haveOrig = true; MT_LOG("cvar %ls: game's %g, ours %g", c.key, now, c.v); }
         if (restore && !c.haveOrig) continue;
@@ -242,23 +252,22 @@ static uintptr_t zoneOf(uintptr_t vol) {  // the town entry of an area volume, 0
         if (get<uint64_t>(d + (uintptr_t)z * zSize) == key) return d + (uintptr_t)z * zSize;
     return 0;
 }
-// Bus is not stored like taxi/garbage/patrol: every update (each second) the town sets it to
-// 1 - residents without transport / residents needing it, from the resident system's per-town record -- so a credit
-// written here was gone a second later (found with a hardware watchpoint, 2026-11-20: the store at 0x14571ab9f on
-// 11-13's exe). The patch makes that store keep the higher of the game's figure and what is there:
-//     subss xmm2,xmm1 | minss xmm2,xmm7 | maxss xmm2,xmm8 | movss [rbx+44],xmm2 | jmp back
-//  -> subss xmm2,xmm1 | maxss xmm2,[rbx+44] | movss [rbx+44],xmm2 | jmp back | nop4
-// The two clamps go: 1 - a/b is at most 1, and the max with a stored 0..1 keeps it at least 0. NPC bus credit then
-// stays, and worldPass drains it at [Town] BusDecayPerSecond so it falls back to the game's own figure over time.
+// Bus is not stored like taxi/garbage/patrol: every update the town sets it from its own passenger history (0.7.21:
+// served / (served + missed); before, 1 - residents without transport / residents needing it), so a credit written here
+// was gone a second later. The patch makes that store keep the higher of the game's figure and what is there:
+//     test edx,edx | jle zero | movd, movd, cvtdq2ps, cvtdq2ps | divss xmm1,xmm0 | jmp on | zero: movaps xmm1,xmm9
+//  -> cvtsi2ss xmm1,eax | test edx,edx | jle max | cvtsi2ss xmm0,edx | divss xmm1,xmm0 | max: maxss xmm1,[rbx+44] | nop7
+// eax (served) is 0 when edx (the total) is, so the empty case still gives 0. NPC bus credit then stays, and worldPass
+// drains it at [Town] BusDecayPerSecond so it falls back to the game's own figure over time.
 static double kBusDecay = 5.55556e-5;  // the game's taxi and garbage drain: 0.2 an hour
 static bool busPatched;
 static void patchBus() {
-    auto hits = find_sig("F3 0F 5E C8 F3 0F 5C D1 F3 0F 5D D7 F3 41 0F 5F D0 F3 0F 11 53 44 E9 ?? ?? ?? ??");
+    auto hits = find_sig("85 D2 7E 14 66 0F 6E C8 66 0F 6E C2 0F 5B C9 0F 5B C0 F3 0F 5E C8 EB 04 41 0F 28 C9 89 53 48 4C 8D 4C 24 ?? "
+                         "48 8D 54 24 ?? F3 0F 11 4B 44");
     if (hits.size() != 1) { MT_LOG("town credit: bus store not found (%d matches) -- NPC buses cannot raise bus here", (int)hits.size()); return; }
-    uintptr_t at = hits[0] + 8;  // the minss
-    int32_t rel = get<int32_t>(hits[0] + 23) + 4;  // the jmp moves 4 bytes earlier
-    uint8_t b[19] = {0xF3, 0x0F, 0x5F, 0x53, 0x44, 0xF3, 0x0F, 0x11, 0x53, 0x44, 0xE9, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00};
-    memcpy(b + 11, &rel, 4);
+    uintptr_t at = hits[0];
+    const uint8_t b[28] = {0xF3, 0x0F, 0x2A, 0xC8, 0x85, 0xD2, 0x7E, 0x08, 0xF3, 0x0F, 0x2A, 0xC2, 0xF3, 0x0F, 0x5E, 0xC8,
+                           0xF3, 0x0F, 0x5F, 0x4B, 0x44, 0x0F, 0x1F, 0x80, 0, 0, 0, 0};
     busPatched = api->patch_bytes(at, b, sizeof b) != 0;
     MT_LOG("town credit: bus store %s at %llx", busPatched ? "patched (keeps the higher figure)" : "PATCH FAILED", (unsigned long long)(at - api->module_base() + 0x140000000ull));
 }
@@ -523,7 +532,7 @@ static DWORD WINAPI run(LPVOID) {
     MT_LOG("mesh: mesh+%x body+%x mass+%x static+%x extbounds+%x boxextent+%x", oMesh, oBody, oMass, oStatic, oExt, oBox);
 
     // ---- cargo rows, read from the loaded tables (any mod's edits included) ----
-    struct Row { float perKm = 0, fragile = 0; int flags = 0; };
+    struct Row { float perKm = 0, fragile = 0; int flags = 0; double base = 0, atMax = 1, kgMin = 0, kgMax = 0; };
     std::unordered_map<uint32_t, Row> rows;  // FName index -> row
     auto loadRows = [&]() {
         for (int i = 0, n = api->num_objects(); i < n; i++) {
@@ -545,6 +554,7 @@ static DWORD WINAPI run(LPVOID) {
             if (!stackAll) rStack = -1;
             int rPer = off(st, "PaymentPer1Km"), rFrag = off(st, "Fragile"), rFlags = off(st, "CargoFlags");
             int rType = off(st, "CargoType");
+            int rBase = off(st, "BasePayment"), rMax = off(st, "PaymentPer1KmMultiplierByMaxWeight"), rKg = off(st, "WeightRange");
             uintptr_t el = get<uintptr_t>(t + rs + 8); int num = get<int>(t + rs + 16);
             int got = 0, flat = 0, stacked = 0;
             for (int j = 0; j < num && j < 4096; j++) {  // TSetElement: FName, uint8*, hash links = 24 bytes
@@ -553,6 +563,10 @@ static DWORD WINAPI run(LPVOID) {
                 Row r; r.perKm = rPer >= 0 ? get<float>(row + rPer) : 0; r.fragile = rFrag >= 0 ? get<float>(row + rFrag) : 0;
                 r.flags = rFlags >= 0 ? get<int>(row + rFlags) : 0;
                 if (r.perKm < 0 || r.perKm > 1e6) continue;
+                if (rBase >= 0 && rMax >= 0 && rKg >= 0) {
+                    r.base = (double)get<int64_t>(row + rBase); r.atMax = get<float>(row + rMax);
+                    r.kgMin = get<double>(row + rKg); r.kgMax = get<double>(row + rKg + 8);
+                }
                 rows[key] = r; got++;
                 if (rType >= 0) cargoTypes[key] = get<uint8_t>(row + rType);
                 // the volume discount: the more a load holds, the less each unit pays. 0 turns
@@ -600,12 +614,14 @@ static DWORD WINAPI run(LPVOID) {
     if (sDem) { sDemMax = off(sDem, "MaxStorage"); sDemSize = get<int>(sDem + L().struct_child_props + 8); }
     storageOn = storageMul != 1 && storageMul > 0 && cPoint && fHasAuth;
     cvarsOn = iniNum(L"capitalist_economy.ini", L"Cvars", L"Enabled", 1) != 0 && systemCDO && fRead && fHasAuth;
+    if (cvarsOn) { sites = findCvars(); InterlockedExchange(&sitesReady, 1); MT_LOG("console variables: %zu found in the exe", sites.size()); }
     MT_LOG("console variables: %s", cvarsOn ? "on where this machine runs the world" : "off");
     MT_LOG("storage x%g%s: point max+%x configs+%x demand+%x/%x/%x overrides+%x | storage config %x bytes, max+%x | demand %x bytes, max+%x",
            storageMul, storageOn ? "" : " (off)", pMax, pStore, pDem, pDemDef, pDemNet, pOv, sStoreSize, sStoreMax, sDemSize, sDemMax);
     auto clampd = [](double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; };
 
     std::unordered_map<uintptr_t, int64_t> wrote;  // cargo -> base we wrote
+    Priced priced; priced.load(gameDir() + L"plugins\\capitalist_economy_priced.txt");
     std::unordered_map<int, int> jobLogged;        // job id -> cargos it had when logged
     int dKey = off(delStruct, "CargoKey"), dNum = off(delStruct, "NumCargos"), dWeight = off(delStruct, "Weight"),
         dDemand = off(delStruct, "PaymentMultiplierByDemand"), dSupply = off(delStruct, "PaymentMultiplierBySupply"),
@@ -638,6 +654,7 @@ static DWORD WINAPI run(LPVOID) {
         if (!sys || rows.empty()) loadRows();
         if (!sys) continue;
         std::unordered_map<int, float> road, pace;  // job id -> PathDistance, PathSpeedKPH
+        struct Bonus { float config, demand, supply; }; std::unordered_map<int, Bonus> bonus;
         bool loaded = false;
         uintptr_t data = get<uintptr_t>(sys + oDeliveries); int num = get<int>(sys + oDeliveries + 8);
         for (int j = 0; j < num && j < 100000; j++)
@@ -647,6 +664,7 @@ static DWORD WINAPI run(LPVOID) {
             loaded = loaded || have > 0;
             road[id] = get<float>(d + dPath);
             pace[id] = dPace >= 0 ? get<float>(d + dPace) : 0;
+            bonus[id] = {get<float>(d + dConfig), get<float>(d + dDemand), get<float>(d + dSupply)};
             // What each open job is worth, for tuning pay against real numbers.
             auto seen = jobLogged.find(id);
             if (seen != jobLogged.end() && seen->second >= (have ? 1 : 0)) continue;
@@ -669,6 +687,13 @@ static DWORD WINAPI run(LPVOID) {
             bool again = it != wrote.end();
             auto job = road.find(get<int>(o + oId));
             if (pay[0] <= 0 || job == road.end() || job->second <= 0) continue;  // not on a job: leave it
+            uint32_t key = get<uint32_t>(o + oKey);
+            auto ours = priced.one.find(Priced::id(name(key), src, dst, pay[0]));
+            if (ours != priced.one.end()) {  // priced before the world was saved
+                if (one[0] != ours->second) { int64_t v[2] = { ours->second, one[0] + one[1] - ours->second }; queueWrite(i, o, o + oOne, v, 16); }
+                wrote[o] = pay[0];
+                continue;
+            }
 
             // paid distance = RoadShare of the road the game priced + the rest of
             // the full straight line between pickup and drop. The weights add up to
@@ -687,7 +712,6 @@ static DWORD WINAPI run(LPVOID) {
             fd *= 1 + (kBonus - 1) * rough;
 
             // weight, size, fragility: nudge vanilla's rate toward a freight curve
-            uint32_t key = get<uint32_t>(o + oKey);
             double kg = get<float>(o + oW);
             uintptr_t mesh = oMesh >= 0 ? get<uintptr_t>(o + oMesh) : 0;
             if (kg <= 0 && mesh && oBody >= 0 && oMass >= 0) kg = get<float>(mesh + oBody + oMass);
@@ -706,11 +730,18 @@ static DWORD WINAPI run(LPVOID) {
             }
 
             double f = fd * fn;
-            int64_t np = (int64_t)llround(pay[0] * f), no = (int64_t)llround(one[0] * f);
+            int64_t was = pay[0], wasOne = one[0];
+            if (row != rows.end() && row->second.perKm > 0) {
+                const Bonus& m = bonus[job->first]; const Row& w = row->second;
+                was = mendPay(pay[0], gamePay(w.base, w.perKm, w.atMax, get<float>(o + oW), w.kgMin, w.kgMax, job->second / 100000, kph, m.config, m.demand, m.supply));
+                if (was != pay[0]) { wasOne = llround((double)one[0] / pay[0] * was); MT_LOG("mended %s: %lld -> %lld", name(key).c_str(), pay[0], was); }
+            }
+            int64_t np = (int64_t)llround(was * f), no = (int64_t)llround(wasOne * f);
             int64_t outPay[2] = { np, pay[0] + pay[1] - np }, outOne[2] = { no, one[0] + one[1] - no };
             queueWrite(i, o, o + oPay, outPay, 16);
             queueWrite(i, o, o + oOne, outOne, 16);
             wrote[o] = np;
+            priced.add(Priced::id(name(key), src, dst, np), no);
             MT_LOG("%s %-22s job %6d  line %6.2f km  road %7.0f  ratio %.2f  kph %.0f  distance x%.2f | %7.1f kg %6.2f m3 row %s  size x%.2f | pay %lld -> %lld",
                    again ? "REPRICED" : "priced", name(key).c_str(), job->first, lineCm / 100000.0, job->second, r, kph, fd,
                    kg, m3, row != rows.end() ? "yes" : "NO", fn, pay[0], np);
