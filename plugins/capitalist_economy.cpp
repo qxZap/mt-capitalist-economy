@@ -9,6 +9,9 @@
 // Recomputes every live cargo's Net_Payment from the cargo's real weight, its
 // size and the straight-line distance between pickup and drop-off.
 //
+// Every kind of income is then multiplied by [Pay] OverallMultiplier (capitalist_income.hpp), and towing has fair prices
+// ([Tow], fair_tow_prices.hpp).
+//
 // It also sets the economy's console variables (employee profit share, depot use, patrol pay..), the [Cvars]
 // section of the ini, wherever this machine runs the world: single player, a host, a dedicated server. They are
 // written in memory once such a world is up (see findCvars) and read back to check. Anywhere else -- the main
@@ -16,6 +19,7 @@
 // A dedicated server also gets them in Config\UserEngine.ini before the engine reads it (the non-cheat ones take
 // there). Not a client: MTNet rewrites that file whole.
 
+#define NOMINMAX
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -24,6 +28,8 @@
 #include <cstring>
 #include "../include/mt_plugin.hpp"
 #include "capitalist_pay.hpp"
+#include "capitalist_income.hpp"
+#include "fair_tow_prices.hpp"
 
 using namespace mt;
 
@@ -757,6 +763,8 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     readCvarSettings();
     if (onServer) writeCvars();
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
+    income::start();
+    if (iniNum(L"capitalist_economy.ini", L"Tow", L"Enabled", 1) != 0) tow::start();
     if (iniNum(L"capitalist_economy.ini", L"Town", L"Enabled", 1) != 0) CloseHandle(CreateThread(nullptr, 0, townThread, nullptr, 0, nullptr));
     return 0;
 }
