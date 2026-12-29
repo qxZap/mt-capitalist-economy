@@ -19,7 +19,7 @@ sys.path.insert(0, MT + "/Rebase")
 import channels  # noqa: E402
 from pipeline import WORK, to_json  # noqa: E402
 
-VANILLA = "D:/MTLiveMap/vanilla_extract/MotorTown/Content"  # the current game build
+VANILLA = channels.VANILLA  # the export DataTableFramework/update.py refreshes: always the current game build
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "qxZap_CapitalistEconomy_P"
 DEST = os.path.join(HERE, NAME, "MotorTown", "Content")
