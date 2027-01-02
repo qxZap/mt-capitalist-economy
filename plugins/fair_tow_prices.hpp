@@ -213,7 +213,8 @@ static DWORD WINAPI run(LPVOID) {
         lay.size = 0xb0; lay.at = off(cNode, "AbsoluteLocation"); lay.flags = off(cNode, "Flags"); lay.cm = off(cEdge, "Distance"); lay.links = off(cNode, "Edges");
         if (off(cNode, "RightSideShoulderDrop") != 0xa8 || lay.at < 0 || lay.flags < 0 || lay.cm < 0) lay.links = -1;
     }
-    MT_LOG("fair tow prices %s", detour() ? "on" : "OFF");
+    const bool on = detour();   // not inside MT_LOG: with logging off its arguments are not run
+    MT_LOG("fair tow prices %s", on ? "on" : "OFF");
     if (lay.links < 0 || !site.graph) MT_LOG("the road map was not recognised: straight lines are used");   // after detour(): it finds site.graph
     return 0;
 }
